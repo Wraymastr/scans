@@ -22,6 +22,9 @@
 .PARAMETER SkipGpo
     Skip parsing every GPO report (faster on domains with lots of GPOs).
 
+.PARAMETER SkipHomeActivity
+    Skip the scan of home/user-data shares that finds the newest file in each user folder.
+
 .PARAMETER StaleDays
     Accounts with no logon in this many days count as stale. Default 90.
 
@@ -36,6 +39,7 @@ param(
     [string]$OutputFolder = 'C:\Temp',
     [switch]$IncludeShareSizes,
     [switch]$SkipGpo,
+    [switch]$SkipHomeActivity,
     [int]$StaleDays = 90
 )
 
@@ -510,6 +514,49 @@ Invoke-Section 'File shares' {
     $userShares = @($shares | Where-Object { $_.Name -match 'home|user|staff|student|pupil|profile|redirect' })
     if ($userShares.Count) { Add-Finding ('Likely user-data shares: ' + (($userShares.Name) -join ', ')) }
     Add-Finding "$($shares.Count) file share(s)"
+
+    if ($userShares.Count -and -not $SkipHomeActivity) {
+        Write-Sub 'Home / user-data folder activity'
+        Write-Note 'Finding the newest file in each user folder. This reads every file, so it can take a few minutes. Use -SkipHomeActivity to skip.'
+        $now   = Get-Date
+        $cut30 = $now.AddDays(-30)
+        $cut90 = $now.AddDays(-90)
+        $allFolders = New-Object System.Collections.Generic.List[object]
+        $summary = foreach ($s in $userShares) {
+            if (-not $s.Path -or -not (Test-Path -LiteralPath $s.Path)) { continue }
+            $folders = @(Get-ChildItem -LiteralPath $s.Path -Directory -Force -ErrorAction SilentlyContinue)
+            $rowsForShare = foreach ($f in $folders) {
+                $newest = $null
+                $count = 0
+                Get-ChildItem -LiteralPath $f.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    $count++
+                    if ($null -eq $newest -or $_.LastWriteTime -gt $newest) { $newest = $_.LastWriteTime }
+                }
+                $item = [pscustomobject]@{ Share = $s.Name; Folder = $f.Name; Files = $count; LastWrite = $newest }
+                $allFolders.Add($item)
+                $item
+            }
+            $rowsForShare = @($rowsForShare)
+            $withFiles = @($rowsForShare | Where-Object { $_.LastWrite })
+            $newestAll = ($withFiles | Sort-Object LastWrite -Descending | Select-Object -First 1).LastWrite
+            $a30 = @($withFiles | Where-Object { $_.LastWrite -ge $cut30 }).Count
+            $a90 = @($withFiles | Where-Object { $_.LastWrite -ge $cut90 }).Count
+            Add-Finding ("{0}: {1} of {2} folders written in last 30 days, {3} in last 90 (newest {4})" -f $s.Name, $a30, $folders.Count, $a90, $(if ($newestAll) { $newestAll.ToString('yyyy-MM-dd') } else { 'none' }))
+            [pscustomobject]@{
+                Share       = $s.Name
+                Folders     = $folders.Count
+                Active30d   = $a30
+                Active90d   = $a90
+                EmptyOrNone = $folders.Count - $withFiles.Count
+                NewestWrite = if ($newestAll) { $newestAll.ToString('yyyy-MM-dd HH:mm') } else { '' }
+            }
+        }
+        $summary | Show-Table
+
+        Write-Sub 'Most recently written user folders (top 20)'
+        $allFolders | Where-Object { $_.LastWrite } | Sort-Object LastWrite -Descending | Select-Object -First 20 |
+            Select-Object Share, Folder, Files, @{ n = 'LastWrite'; e = { $_.LastWrite.ToString('yyyy-MM-dd HH:mm') } } | Show-Table
+    }
 
     Write-Sub 'Active SMB sessions'
     $sess = @(Get-SmbSession -ErrorAction SilentlyContinue)
