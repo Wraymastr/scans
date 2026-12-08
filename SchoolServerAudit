@@ -65,6 +65,12 @@ function Limit-Text {
     return $Text
 }
 
+function Hide-Secret {
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    return ($Text -replace '(?i)((?:--?|/)\w*(?:key|token|password|passwd|pwd|secret|apikey)\w*[ =:]+)("[^"]*"|\S+)', '$1****')
+}
+
 function Show-Table {
     param([Parameter(ValueFromPipeline = $true)]$InputObject, [object[]]$Property)
     begin   { $items = New-Object System.Collections.Generic.List[object] }
@@ -170,7 +176,7 @@ Invoke-Section 'System overview' {
     Write-Sub 'Disks'
     Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
         $pct = if ($_.Size) { [math]::Round($_.FreeSpace / $_.Size * 100, 0) } else { 0 }
-        if ($pct -lt 15) { Add-Finding "Low disk space on $($_.DeviceID) ($pct% free)" }
+        if ($pct -le 20) { Add-Finding "Low disk space on $($_.DeviceID) ($pct% free)" }
         [pscustomobject]@{ Drive = $_.DeviceID; Label = $_.VolumeName; SizeGB = [math]::Round($_.Size / 1GB, 1); FreeGB = [math]::Round($_.FreeSpace / 1GB, 1); FreePct = $pct; FS = $_.FileSystem }
     } | Show-Table
 
@@ -547,7 +553,7 @@ Invoke-Section 'Print server' {
     if (-not (Test-Cmd 'Get-Printer')) { Write-Note 'PrintManagement module not available.'; return }
     $ports = @{}
     Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { $ports[$_.Name] = $_.PrinterHostAddress }
-    $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Shared })
+    $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Shared -and "$($_.Type)" -eq 'Local' })
     $printers | Sort-Object Name | Select-Object Name, ShareName, DriverName, PortName, @{ n = 'IP'; e = { $ports[$_.PortName] } }, Location, Published | Show-Table
     if ($printers.Count) { Add-Finding "$($printers.Count) shared print queue(s)" }
 }
@@ -564,9 +570,9 @@ Invoke-Section 'Known school software, licence servers and agents' {
         'Identity / cloud sync' = 'Azure AD Connect|Entra Connect|Microsoft Entra|Provisioning Agent|AADConnect|ADSync|Google Cloud Directory Sync|GCDS|Password Sync|Google Workspace Password|G Suite Password|Intune Connector|ODJ Connector|GCPW'
         'Print management'      = 'PaperCut|Equitrac|uniFLOW|FollowMe|YSoft|SafeQ|PrinterLogic|Pharos'
         'Printer drivers/tools' = 'Konica|Fiery|Ricoh|Kyocera|Fuji ?Xerox|FUJIFILM|Canon|Brother|Epson|Toshiba|Lexmark|HP Universal'
-        'Backup'                = 'Veeam|Backup Exec|Acronis|ShadowProtect|StorageCraft|Datto|Macrium|Carbonite|Arcserve|Altaro|Active Backup|Cohesity|Rubrik|N-able Backup'
-        'Security / AV'         = 'Sophos|ESET|Bitdefender|Trend ?Micro|Webroot|Symantec|McAfee|Trellix|CrowdStrike|SentinelOne|SentinelAgent|Malwarebytes|Kaspersky|Huntress|Cylance|Carbon Black'
-        'Remote access / RMM'   = 'TeamViewer|ScreenConnect|ConnectWise|AnyDesk|Splashtop|N-able|N-central|NinjaRMM|NinjaOne|CentraStage|Kaseya|Atera|LogMeIn|GoTo ?(Resolve|Assist)|Action1|Syncro|RustDesk|Tailscale|ZeroTier'
+        'Security / AV'         = 'Sophos|ESET|Bitdefender|Trend ?Micro|Webroot|Symantec|McAfee|Trellix|CrowdStrike|SentinelOne|SentinelAgent|Malwarebytes|Kaspersky|Huntress|Cylance|Carbon Black|Datto EDR|Datto ?AV|Infocyte|HUNTAgent|RocketAgent|RocketCyber'
+        'Remote access / RMM'   = 'TeamViewer|ScreenConnect|ConnectWise|AnyDesk|Splashtop|N-able|N-central|NinjaRMM|NinjaOne|Datto RMM|CentraStage|Kaseya|Atera|LogMeIn|GoTo ?(Resolve|Assist)|Action1|Syncro|RustDesk|Tailscale|ZeroTier|uvnc|UltraVNC'
+        'Backup'                = 'Veeam|Backup Exec|Acronis|ShadowProtect|ShadowSnap|StorageCraft|Datto (Windows Agent|Backup|SIRIS)|Macrium|Carbonite|Arcserve|Altaro|Active Backup|Cohesity|Rubrik|N-able Backup'
         'Deployment / mgmt'     = 'Configuration Manager|SCCM|ConfigMgr|Deployment Toolkit|MDT\b|PDQ|Lansweeper|ManageEngine|Specops|Ivanti|Chocolatey'
         'Database'              = 'Microsoft SQL Server \d{4} \(64-bit\)|SQL Server \(|SQL Server Express|MySQL Server|MariaDB|PostgreSQL|FileMaker Server|Firebird|MongoDB'
         'Web / runtime'         = 'Apache|Tomcat|nginx|XAMPP|WampServer|Java\(TM\)|Java \d|OpenJDK|Temurin|Corretto|Node\.js|PHP \d'
@@ -691,9 +697,10 @@ Invoke-Section 'Hyper-V guests' {
 
 Invoke-Section 'Third-party services' {
     $third = @($script:Services | Where-Object { $_.PathName -and $_.PathName -notmatch '^"?[A-Za-z]:\\Windows\\' -and $_.PathName -notmatch 'Windows Defender' })
-    $third | Sort-Object State, DisplayName | Select-Object State, StartMode, Name, DisplayName, StartName, @{ n = 'Path'; e = { Limit-Text $_.PathName 110 } } | Show-Table
+    $third | Sort-Object State, DisplayName | Select-Object State, StartMode, Name, DisplayName, StartName, @{ n = 'Path'; e = { Limit-Text (Hide-Secret $_.PathName) 110 } } | Show-Table
 
-    $stopped = @($third | Where-Object { $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' })
+    $onDemand = 'GoogleUpdater|gupdate|edgeupdate|MozillaMaintenance|uvnc_service|sppsvc'
+    $stopped = @($third | Where-Object { $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' -and $_.Name -notmatch $onDemand })
     if ($stopped.Count) {
         Write-Flag ('Set to Automatic but not running: ' + (($stopped.DisplayName) -join ', '))
         Add-Finding "$($stopped.Count) third-party auto-start service(s) not running"
@@ -713,7 +720,7 @@ Invoke-Section 'Listening ports' {
         1688 = 'KMS'; 1812 = 'RADIUS'; 1813 = 'RADIUS acct'; 1947 = 'Sentinel HASP licence'; 2080 = 'Autodesk licence (adskflex)'; 3268 = 'Global Catalog'
         3269 = 'Global Catalog SSL'; 3306 = 'MySQL'; 3389 = 'RDP'; 4011 = 'PXE'; 5053 = 'RLM licence'; 5432 = 'PostgreSQL'; 5985 = 'WinRM'; 5986 = 'WinRM SSL'
         8080 = 'HTTP alt'; 8443 = 'HTTPS alt'; 8530 = 'WSUS'; 8531 = 'WSUS SSL'; 9100 = 'Raw print'; 9191 = 'PaperCut'; 9192 = 'PaperCut SSL'
-        9389 = 'AD Web Services'; 22350 = 'CodeMeter licence'; 25734 = 'SolidWorks SNL licence'
+        9389 = 'AD Web Services'; 3050 = 'Firebird DB'; 47001 = 'WinRM (local listener)'; 22350 = 'CodeMeter licence'; 25734 = 'SolidWorks SNL licence'
     }
     27000..27009 | ForEach-Object { $portNames[$_] = 'FlexLM licence' }
     $licencePorts = @(1947, 2080, 5053, 22350, 25734) + (27000..27009)
@@ -752,7 +759,7 @@ Invoke-Section 'Scheduled tasks (non-Microsoft)' {
             Task       = $_.TaskPath + $_.TaskName
             State      = $_.State
             RunAs      = $_.Principal.UserId
-            Action     = Limit-Text ((($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | ')) 110
+            Action     = Limit-Text (Hide-Secret (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | ')) 110
             LastRun    = if ($info -and $info.LastRunTime -and $info.LastRunTime.Year -gt 2000) { $info.LastRunTime.ToString('yyyy-MM-dd HH:mm') } else { '' }
             LastResult = if ($info) { '0x{0:X}' -f $info.LastTaskResult } else { '' }
         }
@@ -797,7 +804,10 @@ Invoke-Section 'Backups and shadow copies' {
 Invoke-Section 'Recent errors (last 24 hours)' {
     $since = (Get-Date).AddDays(-1)
     foreach ($log in @('System', 'Application', 'Directory Service', 'DNS Server', 'DFS Replication')) {
-        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2; StartTime = $since } -ErrorAction SilentlyContinue)
+        if (-not (Get-WinEvent -ListLog $log -ErrorAction SilentlyContinue)) { continue }
+        $ev = @()
+        try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2; StartTime = $since } -ErrorAction Stop) }
+        catch { if ($_.Exception.Message -notmatch 'No events were found') { Write-Note "Could not read $log log: $($_.Exception.Message)" } }
         if (-not $ev.Count) { continue }
         Write-Sub "$log : $($ev.Count) error(s)"
         $ev | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object {
