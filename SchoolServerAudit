@@ -1,0 +1,825 @@
+<#
+.SYNOPSIS
+    Quick, read-only audit of a school Windows server.
+
+.DESCRIPTION
+    Takes an inventory of what a school server is doing, for support handover or cloud migration planning:
+    system info, roles, Active Directory, home drives, roaming profiles, GPO drive maps / folder redirection /
+    printers / scripts, NETLOGON scripts, DHCP, DNS, file shares, DFS, print queues, known school and NZ
+    education software (KAMAR, Access-It, PaperCut, licence servers, sync tools, CCTV/door access, backup, RMM),
+    SQL databases, IIS sites, Hyper-V guests, third-party services, listening ports, scheduled tasks,
+    certificates, backups and recent errors.
+
+    Changes nothing on the server. Saves a transcript of everything shown to the output folder.
+    Works on Windows Server 2012 R2 and later (PowerShell 4+). Run it elevated for full results.
+
+.PARAMETER OutputFolder
+    Where the report is saved. Default C:\Temp.
+
+.PARAMETER IncludeShareSizes
+    Measure the size and file count of each share (robocopy list-only mode; can take a while on big shares).
+
+.PARAMETER SkipGpo
+    Skip parsing every GPO report (faster on domains with lots of GPOs).
+
+.PARAMETER StaleDays
+    Accounts with no logon in this many days count as stale. Default 90.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Get-SchoolServerAudit.ps1
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Get-SchoolServerAudit.ps1 -IncludeShareSizes -StaleDays 180
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputFolder = 'C:\Temp',
+    [switch]$IncludeShareSizes,
+    [switch]$SkipGpo,
+    [int]$StaleDays = 90
+)
+
+#region Helpers ---------------------------------------------------------------
+
+$script:Findings = New-Object System.Collections.Generic.List[string]
+
+function Write-Header {
+    param([string]$Text)
+    Write-Host ''
+    Write-Host ('=' * 90) -ForegroundColor DarkCyan
+    Write-Host ('  ' + $Text.ToUpper()) -ForegroundColor Cyan
+    Write-Host ('=' * 90) -ForegroundColor DarkCyan
+}
+function Write-Sub  { param([string]$Text) Write-Host ''; Write-Host "--- $Text ---" -ForegroundColor Yellow }
+function Write-Note { param([string]$Text) Write-Host "    $Text" -ForegroundColor Gray }
+function Write-Flag { param([string]$Text) Write-Host "    [!] $Text" -ForegroundColor Magenta }
+function Add-Finding { param([string]$Text) $script:Findings.Add($Text) }
+
+function Test-Cmd { param([string]$Name) [bool](Get-Command -Name $Name -ErrorAction SilentlyContinue) }
+function Test-Mod { param([string]$Name) [bool](Get-Module -ListAvailable -Name $Name -ErrorAction SilentlyContinue) }
+
+function Limit-Text {
+    param([string]$Text, [int]$Max = 120)
+    if (-not $Text) { return '' }
+    if ($Text.Length -gt $Max) { return $Text.Substring(0, $Max - 3) + '...' }
+    return $Text
+}
+
+function Show-Table {
+    param([Parameter(ValueFromPipeline = $true)]$InputObject, [object[]]$Property)
+    begin   { $items = New-Object System.Collections.Generic.List[object] }
+    process { if ($null -ne $InputObject) { $items.Add($InputObject) } }
+    end {
+        if ($items.Count -eq 0) { Write-Note '(none found)'; return }
+        if ($Property) { $text = $items | Format-Table -Property $Property -AutoSize | Out-String -Width 4096 }
+        else           { $text = $items | Format-Table -AutoSize | Out-String -Width 4096 }
+        Write-Host $text.TrimEnd()
+    }
+}
+
+function Show-List {
+    param([Parameter(ValueFromPipeline = $true)]$InputObject)
+    process { if ($null -ne $InputObject) { Write-Host (($InputObject | Format-List | Out-String -Width 4096).Trim()) } }
+}
+
+function Invoke-Section {
+    param([string]$Name, [scriptblock]$Body)
+    Write-Header $Name
+    $ErrorActionPreference = 'Stop'
+    try { & $Body }
+    catch { Write-Host "    Section error: $($_.Exception.Message)" -ForegroundColor Red }
+}
+
+function Get-FolderSize {
+    param([string]$Path)
+    $p = $Path.TrimEnd('\')
+    if ($p -match ':$') { $p += '\.' }
+    $out = & robocopy.exe $p 'C:\__audit_null__' /L /E /NJH /BYTES /NFL /NDL /NC /NP /XJ /R:0 /W:0
+    $bytes = 0; $files = 0
+    foreach ($line in $out) {
+        if ($line -match '^\s*Bytes\s*:\s*(\d+)')     { $bytes = [int64]$Matches[1] }
+        elseif ($line -match '^\s*Files\s*:\s*(\d+)') { $files = [int64]$Matches[1] }
+    }
+    [pscustomobject]@{ GB = [math]::Round($bytes / 1GB, 2); Files = $files }
+}
+
+#endregion
+
+#region Setup -----------------------------------------------------------------
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (-not (Test-Path $OutputFolder)) { New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null }
+$reportPath = Join-Path $OutputFolder ('ServerAudit_{0}_{1}.txt' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmm'))
+try { Start-Transcript -Path $reportPath -Force | Out-Null } catch { Write-Warning "Could not start transcript: $($_.Exception.Message)" }
+
+#endregion
+
+try {
+
+Write-Host ''
+Write-Host "School server audit: $env:COMPUTERNAME" -ForegroundColor Green
+Write-Host "Run by $env:USERDOMAIN\$env:USERNAME at $(Get-Date -Format 'yyyy-MM-dd HH:mm')" -ForegroundColor Green
+if (-not $isAdmin) { Write-Flag 'Not running elevated: SMB sessions, backups, some event logs and task details may be missing.' }
+
+$script:Services = @(Get-CimInstance Win32_Service)
+$script:IsDC     = [bool]($script:Services | Where-Object Name -eq 'NTDS')
+
+#region System overview -------------------------------------------------------
+
+Invoke-Section 'System overview' {
+    $os   = Get-CimInstance Win32_OperatingSystem
+    $cs   = Get-CimInstance Win32_ComputerSystem
+    $bios = Get-CimInstance Win32_BIOS
+    $up   = (Get-Date) - $os.LastBootUpTime
+    $roleName = @('Standalone workstation', 'Member workstation', 'Standalone server', 'Member server', 'Backup domain controller', 'Primary domain controller')[[int]$cs.DomainRole]
+    $isVm = $cs.Model -match 'Virtual|VMware|KVM|QEMU|HVM|Xen'
+
+    $pending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+               (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+               [bool](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue)
+
+    $lastHf = Get-HotFix -ErrorAction SilentlyContinue | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
+    $ntp    = (cmd /c 'w32tm /query /source 2>nul' | Out-String).Trim()
+
+    [pscustomobject]@{
+        Hostname      = $env:COMPUTERNAME
+        Domain        = $cs.Domain
+        Role          = $roleName
+        OS            = "$($os.Caption) (build $($os.BuildNumber))"
+        Installed     = $os.InstallDate
+        LastBoot      = $os.LastBootUpTime
+        Uptime        = '{0} days {1} hours' -f $up.Days, $up.Hours
+        Hardware      = "$($cs.Manufacturer) $($cs.Model)"
+        Virtual       = $isVm
+        Serial        = $bios.SerialNumber
+        LogicalCPUs   = $cs.NumberOfLogicalProcessors
+        RAM_GB        = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+        FreeRAM_GB    = [math]::Round($os.FreePhysicalMemory * 1KB / 1GB, 1)
+        LastPatch     = if ($lastHf) { "$($lastHf.HotFixID) on $($lastHf.InstalledOn.ToString('yyyy-MM-dd'))" } else { 'unknown' }
+        RebootPending = $pending
+        TimeSource    = $ntp
+    } | Show-List
+
+    if ($os.Caption -match '2008|2012') { Write-Flag 'This OS is out of Microsoft support.'; Add-Finding "OS out of support: $($os.Caption)" }
+    elseif ($os.Caption -match '2016')  { Write-Flag 'Server 2016 extended support ends 12 Jan 2027.'; Add-Finding 'Server 2016: extended support ends 12 Jan 2027' }
+    if ($pending) { Add-Finding 'Reboot pending' }
+    if ($up.TotalDays -gt 60) { Add-Finding "Uptime is $($up.Days) days (patching may be behind)" }
+    if ($lastHf -and $lastHf.InstalledOn -lt (Get-Date).AddDays(-60)) { Add-Finding "Last update installed $($lastHf.InstalledOn.ToString('yyyy-MM-dd'))" }
+
+    Write-Sub 'Disks'
+    Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+        $pct = if ($_.Size) { [math]::Round($_.FreeSpace / $_.Size * 100, 0) } else { 0 }
+        if ($pct -lt 15) { Add-Finding "Low disk space on $($_.DeviceID) ($pct% free)" }
+        [pscustomobject]@{ Drive = $_.DeviceID; Label = $_.VolumeName; SizeGB = [math]::Round($_.Size / 1GB, 1); FreeGB = [math]::Round($_.FreeSpace / 1GB, 1); FreePct = $pct; FS = $_.FileSystem }
+    } | Show-Table
+
+    Write-Sub 'Network'
+    Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4Address } | ForEach-Object {
+        $dhcp = (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).Dhcp
+        [pscustomobject]@{
+            Interface = $_.InterfaceAlias
+            IPv4      = ($_.IPv4Address.IPAddress -join ', ')
+            Prefix    = ($_.IPv4Address.PrefixLength -join ', ')
+            Gateway   = ($_.IPv4DefaultGateway.NextHop -join ', ')
+            DNS       = (($_.DNSServer | Where-Object { $_.AddressFamily -eq 2 }).ServerAddresses -join ', ')
+            DHCP      = $dhcp
+        }
+    } | Show-Table
+
+    Write-Sub 'Logged-on sessions'
+    $q = cmd /c 'query user 2>nul'
+    if ($q) { $q | ForEach-Object { Write-Note $_ } } else { Write-Note '(none or unavailable)' }
+
+    if (-not $script:IsDC) {
+        Write-Sub 'Local Administrators group'
+        try { Get-LocalGroupMember -Group 'Administrators' -ErrorAction Stop | Select-Object Name, ObjectClass, PrincipalSource | Show-Table }
+        catch { cmd /c 'net localgroup administrators 2>nul' | Where-Object { $_ -and $_ -notmatch '^(Alias name|Comment|Members|-+|The command)' } | ForEach-Object { Write-Note $_ } }
+    }
+}
+
+#endregion
+
+#region Roles -----------------------------------------------------------------
+
+Invoke-Section 'Installed roles and role services' {
+    if (-not (Test-Cmd 'Get-WindowsFeature')) { Write-Note 'Get-WindowsFeature not available (not a server OS?).'; return }
+    $f = @(Get-WindowsFeature | Where-Object { $_.Installed -and ($_.FeatureType -eq 'Role' -or $_.FeatureType -eq 'Role Service') })
+    $f | Select-Object Name, DisplayName, FeatureType | Show-Table
+
+    $interesting = @{
+        'AD-Domain-Services' = 'AD DS'; 'DHCP' = 'DHCP'; 'DNS' = 'DNS'; 'FS-DFS-Namespace' = 'DFS-N'; 'FS-DFS-Replication' = 'DFS-R'
+        'Print-Server' = 'Print Server'; 'UpdateServices' = 'WSUS'; 'WDS' = 'WDS'; 'RDS-Licensing' = 'RDS Licensing'
+        'RDS-RD-Server' = 'RD Session Host'; 'ADCS-Cert-Authority' = 'Certificate Authority'; 'NPAS' = 'NPS/RADIUS'
+        'Hyper-V' = 'Hyper-V'; 'Web-Server' = 'IIS'; 'ADFS-Federation' = 'AD FS'; 'VolumeActivation' = 'Volume Activation'
+    }
+    $found = @($f | Where-Object { $interesting.ContainsKey($_.Name) } | ForEach-Object { $interesting[$_.Name] })
+    if ($found.Count) { Add-Finding ('Roles: ' + ($found -join ', ')) }
+}
+
+#endregion
+
+#region Active Directory, home drives, profiles -------------------------------
+
+Invoke-Section 'Active Directory' {
+    if (-not (Test-Mod 'ActiveDirectory')) { Write-Note 'ActiveDirectory module not available. Run on a DC or install RSAT AD tools.'; return }
+    Import-Module ActiveDirectory -Verbose:$false
+
+    $dom = Get-ADDomain
+    $for = Get-ADForest
+    $recycle = $false
+    try { $recycle = [bool](Get-ADOptionalFeature -Filter "Name -eq 'Recycle Bin Feature'").EnabledScopes.Count } catch { }
+
+    if ($script:IsDC) { Add-Finding "This server is a domain controller for $($dom.DNSRoot)" }
+
+    [pscustomobject]@{
+        Domain          = $dom.DNSRoot
+        NetBIOS         = $dom.NetBIOSName
+        DomainMode      = $dom.DomainMode
+        ForestMode      = $for.ForestMode
+        PDCEmulator     = $dom.PDCEmulator
+        RIDMaster       = $dom.RIDMaster
+        Infrastructure  = $dom.InfrastructureMaster
+        SchemaMaster    = $for.SchemaMaster
+        DomainNaming    = $for.DomainNamingMaster
+        Sites           = ($for.Sites -join ', ')
+        UPNSuffixes     = if ($for.UPNSuffixes) { $for.UPNSuffixes -join ', ' } else { '(none extra)' }
+        RecycleBin      = $recycle
+    } | Show-List
+
+    if ($dom.DNSRoot -match '\.(local|lan|internal|localdomain|corp|intranet)$' -and -not $for.UPNSuffixes) {
+        Write-Flag "Non-routable domain ($($dom.DNSRoot)) and no extra UPN suffixes. Entra/Google sync needs a routable UPN."
+        Add-Finding 'Non-routable AD domain with no routable UPN suffix'
+    }
+    if (-not $recycle) { Add-Finding 'AD Recycle Bin is not enabled' }
+
+    Write-Sub 'Domain controllers'
+    Get-ADDomainController -Filter * | Select-Object Name, IPv4Address, OperatingSystem, Site, IsGlobalCatalog, IsReadOnly | Show-Table
+
+    Write-Sub 'Domain Admins (recursive)'
+    Get-ADGroupMember -Identity "$($dom.DomainSID)-512" -Recursive | Select-Object Name, SamAccountName, objectClass | Show-Table
+
+    Write-Sub "Accounts (stale = no logon in $StaleDays days)"
+    $cutoff = (Get-Date).AddDays(-$StaleDays)
+    $script:ADUsers = @(Get-ADUser -Filter * -Properties LastLogonDate, HomeDirectory, HomeDrive, ProfilePath, ScriptPath, PasswordNeverExpires)
+    $comps = @(Get-ADComputer -Filter * -Properties LastLogonDate, OperatingSystem)
+    $uEn = @($script:ADUsers | Where-Object { $_.Enabled })
+    $cEn = @($comps | Where-Object { $_.Enabled })
+    @(
+        [pscustomobject]@{ Object = 'Users';     Total = $script:ADUsers.Count; Enabled = $uEn.Count; EnabledStale = @($uEn | Where-Object { -not $_.LastLogonDate -or $_.LastLogonDate -lt $cutoff }).Count; PwdNeverExpires = @($uEn | Where-Object { $_.PasswordNeverExpires }).Count }
+        [pscustomobject]@{ Object = 'Computers'; Total = $comps.Count;          Enabled = $cEn.Count; EnabledStale = @($cEn | Where-Object { -not $_.LastLogonDate -or $_.LastLogonDate -lt $cutoff }).Count; PwdNeverExpires = '' }
+    ) | Show-Table
+
+    Write-Sub 'Enabled computers by OS'
+    $cEn | Group-Object OperatingSystem | Sort-Object Count -Descending |
+        Select-Object Count, @{ n = 'OperatingSystem'; e = { if ($_.Name) { $_.Name } else { '(unknown)' } } } | Show-Table
+
+    Write-Sub 'Directory sync accounts'
+    $msol = @(Get-ADUser -Filter "SamAccountName -like 'MSOL_*'" -Properties Description)
+    if ($msol.Count) {
+        $msol | ForEach-Object { Write-Note "$($_.SamAccountName): $($_.Description)" }
+        Add-Finding 'Entra Connect (Azure AD Connect) account exists in AD. Its description names the server it runs on.'
+    } else { Write-Note 'No MSOL_ (Entra Connect) accounts found.' }
+    try {
+        $gmsa = @(Get-ADServiceAccount -Filter "Name -like 'provAgentgMSA*'" -ErrorAction Stop)
+        if ($gmsa.Count) { Write-Note 'Entra Cloud Sync gMSA found (provAgentgMSA).'; Add-Finding 'Entra Cloud Sync agent account exists in AD' }
+    } catch { }
+
+    Write-Sub 'Home drives (AD user HomeDirectory)'
+    $withHome = @($script:ADUsers | Where-Object { $_.HomeDirectory })
+    if ($withHome.Count) {
+        $withHome | Group-Object { Split-Path $_.HomeDirectory -Parent } | Sort-Object Count -Descending | ForEach-Object {
+            [pscustomobject]@{
+                HomeRoot   = $_.Name
+                Users      = $_.Count
+                Enabled    = @($_.Group | Where-Object { $_.Enabled }).Count
+                Letters    = (($_.Group | ForEach-Object { $_.HomeDrive } | Where-Object { $_ } | Sort-Object -Unique) -join ',')
+                ThisServer = ($_.Name -like "\\$env:COMPUTERNAME\*" -or $_.Name -like "\\$env:COMPUTERNAME.*")
+            }
+        } | Show-Table
+        Add-Finding "$($withHome.Count) AD users have a home drive set in AD"
+    } else { Write-Note 'No users have HomeDirectory set. Home drives may be mapped by GPO or logon script (see below).' }
+
+    Write-Sub 'Roaming profiles (AD user ProfilePath)'
+    $withProf = @($script:ADUsers | Where-Object { $_.ProfilePath })
+    if ($withProf.Count) {
+        $withProf | Group-Object { Split-Path $_.ProfilePath -Parent } | Sort-Object Count -Descending |
+            Select-Object @{ n = 'ProfileRoot'; e = { $_.Name } }, @{ n = 'Users'; e = { $_.Count } } | Show-Table
+        Add-Finding "$($withProf.Count) AD users have roaming profiles"
+    } else { Write-Note 'No roaming profiles set on user accounts.' }
+
+    Write-Sub 'Logon scripts set on user accounts'
+    $script:ADUsers | Where-Object { $_.ScriptPath } | Group-Object ScriptPath | Sort-Object Count -Descending |
+        Select-Object @{ n = 'Script'; e = { $_.Name } }, @{ n = 'Users'; e = { $_.Count } } | Show-Table
+}
+
+#endregion
+
+#region Group Policy ----------------------------------------------------------
+
+Invoke-Section 'Group Policy' {
+    if ($SkipGpo) { Write-Note 'Skipped (-SkipGpo).'; return }
+    if (-not (Test-Mod 'GroupPolicy')) { Write-Note 'GroupPolicy module not available. Run on a DC or install RSAT GPMC.'; return }
+    Import-Module GroupPolicy -Verbose:$false
+
+    $gpos = @(Get-GPO -All | Sort-Object DisplayName)
+    Write-Note "Parsing $($gpos.Count) GPO reports..."
+
+    $rows      = New-Object System.Collections.Generic.List[object]
+    $drives    = New-Object System.Collections.Generic.List[object]
+    $redirects = New-Object System.Collections.Generic.List[object]
+    $printers  = New-Object System.Collections.Generic.List[object]
+    $scripts   = New-Object System.Collections.Generic.List[object]
+
+    foreach ($g in $gpos) {
+        try { $raw = Get-GPOReport -Guid $g.Id -ReportType Xml } catch { continue }
+        $ext   = @([regex]::Matches($raw, 'xsi:type="q\d+:([A-Za-z]+)"') | ForEach-Object { $_.Groups[1].Value -replace 'Settings$', '' } | Sort-Object -Unique)
+        $links = @([regex]::Matches($raw, '<SOMPath>([^<]+)</SOMPath>') | ForEach-Object { $_.Groups[1].Value })
+        $x = [xml]$raw
+
+        foreach ($n in $x.SelectNodes("//*[local-name()='Drive']/*[local-name()='Properties']")) {
+            $drives.Add([pscustomobject]@{ GPO = $g.DisplayName; Letter = $n.GetAttribute('letter'); Path = $n.GetAttribute('path'); Action = $n.GetAttribute('action'); Label = $n.GetAttribute('label') })
+        }
+        foreach ($n in $x.SelectNodes("//*[local-name()='DestinationPath']")) {
+            $redirects.Add([pscustomobject]@{ GPO = $g.DisplayName; Destination = $n.InnerText })
+        }
+        foreach ($n in $x.SelectNodes("//*[local-name()='SharedPrinter']/*[local-name()='Properties']")) {
+            $printers.Add([pscustomobject]@{ GPO = $g.DisplayName; Printer = $n.GetAttribute('path'); Action = $n.GetAttribute('action') })
+        }
+        foreach ($n in $x.SelectNodes("//*[local-name()='Script']/*[local-name()='Command']")) {
+            $scripts.Add([pscustomobject]@{ GPO = $g.DisplayName; Script = $n.InnerText })
+        }
+
+        $rows.Add([pscustomobject]@{
+            GPO      = $g.DisplayName
+            Status   = $g.GpoStatus
+            Modified = $g.ModificationTime.ToString('yyyy-MM-dd')
+            Links    = $links.Count
+            Settings = ($ext -join ', ')
+        })
+    }
+
+    Write-Sub 'GPOs'
+    $rows | Show-Table
+    $unlinked = @($rows | Where-Object { $_.Links -eq 0 })
+    if ($unlinked.Count) { Write-Flag "$($unlinked.Count) GPO(s) are not linked anywhere." }
+
+    Write-Sub 'Drive maps (Group Policy Preferences)'
+    $drives | Sort-Object Letter | Show-Table
+    Write-Sub 'Folder redirection destinations'
+    $redirects | Sort-Object Destination -Unique | Show-Table
+    Write-Sub 'Printers deployed by GPP'
+    $printers | Show-Table
+    Write-Sub 'Scripts in GPOs'
+    $scripts | Show-Table
+
+    if ($drives.Count)    { Add-Finding "$($drives.Count) GPP drive map(s) in GPOs" }
+    if ($redirects.Count) { Add-Finding 'Folder redirection is configured in GPO' }
+
+    $allPaths = @($drives.Path) + @($redirects.Destination) + @($printers.Printer) + @($scripts.Script)
+    $servers = @($allPaths | Where-Object { $_ } | ForEach-Object { if ($_ -match '^\\\\([^\\]+)\\') { $Matches[1].ToUpper() } } | Sort-Object -Unique)
+    if ($servers.Count) {
+        Write-Sub 'Servers referenced by GPO paths'
+        Write-Note ($servers -join ', ')
+        Add-Finding ('Servers referenced in GPOs: ' + ($servers -join ', '))
+    }
+}
+
+Invoke-Section 'NETLOGON scripts' {
+    $nl = Get-SmbShare -Name 'NETLOGON' -ErrorAction SilentlyContinue
+    if (-not $nl) { Write-Note 'No NETLOGON share on this server.'; return }
+    $files = @(Get-ChildItem -Path $nl.Path -Recurse -File -Include *.bat, *.cmd, *.vbs, *.ps1, *.kix -ErrorAction SilentlyContinue)
+    Write-Note "$($files.Count) script file(s) in $($nl.Path)"
+    if ($files.Count) {
+        $files | Select-String -Pattern 'net\s+use|MapNetworkDrive|New-PSDrive|AddWindowsPrinterConnection|\\\\[\w.\-]+\\' -ErrorAction SilentlyContinue |
+            Select-Object -First 60 |
+            ForEach-Object { [pscustomobject]@{ File = $_.Filename; Line = $_.LineNumber; Text = (Limit-Text $_.Line.Trim() 140) } } | Show-Table
+    }
+}
+
+#endregion
+
+#region DHCP ------------------------------------------------------------------
+
+Invoke-Section 'DHCP server' {
+    $svc = $script:Services | Where-Object Name -eq 'DHCPServer'
+    if (-not $svc) { Write-Note 'DHCP Server not installed.'; return }
+    Write-Note "DHCP Server service: $($svc.State) ($($svc.StartMode))"
+    if (-not (Test-Cmd 'Get-DhcpServerv4Scope')) { Write-Note 'DhcpServer PowerShell module missing.'; return }
+
+    Write-Sub 'DHCP servers authorised in AD'
+    try { Get-DhcpServerInDC -ErrorAction Stop | Select-Object DnsName, IPAddress | Show-Table } catch { Write-Note 'Could not query authorised servers.' }
+
+    Write-Sub 'Server-level options'
+    Get-DhcpServerv4OptionValue -ErrorAction SilentlyContinue | Select-Object OptionId, Name, @{ n = 'Value'; e = { $_.Value -join ', ' } } | Show-Table
+
+    Write-Sub 'IPv4 scopes'
+    $scopes = @(Get-DhcpServerv4Scope)
+    $stats = @{}
+    Get-DhcpServerv4ScopeStatistics -ErrorAction SilentlyContinue | ForEach-Object { $stats[$_.ScopeId.IPAddressToString] = $_ }
+
+    $scopes | ForEach-Object {
+        $id = $_.ScopeId.IPAddressToString
+        $st = $stats[$id]
+        $opts = @{}
+        Get-DhcpServerv4OptionValue -ScopeId $_.ScopeId -ErrorAction SilentlyContinue | ForEach-Object { $opts[[int]$_.OptionId] = ($_.Value -join ',') }
+        $res = @(Get-DhcpServerv4Reservation -ScopeId $_.ScopeId -ErrorAction SilentlyContinue).Count
+        $pct = if ($st) { [math]::Round($st.PercentageInUse, 0) } else { $null }
+        if ($pct -ge 85) { Add-Finding "DHCP scope $id ($($_.Name)) is $pct% full" }
+        [pscustomobject]@{
+            Scope = $id; Name = $_.Name; Range = "$($_.StartRange) - $($_.EndRange)"; Mask = $_.SubnetMask; State = $_.State
+            Lease = $_.LeaseDuration; InUse = $(if ($st) { $st.AddressesInUse }); Free = $(if ($st) { $st.AddressesFree }); PctUsed = $pct
+            Reserved = $res; Router = $opts[3]; DNS = $opts[6]; Opt66 = $opts[66]; Opt67 = $opts[67]
+        }
+    } | Show-Table
+    Write-Note 'Only scope-level options shown. Blank Router/DNS means inherited from the server options above.'
+
+    Write-Sub 'Failover relationships'
+    Get-DhcpServerv4Failover -ErrorAction SilentlyContinue | Select-Object Name, PartnerServer, Mode, State, @{ n = 'Scopes'; e = { ($_.ScopeId | ForEach-Object { $_.IPAddressToString }) -join ', ' } } | Show-Table
+
+    Add-Finding "DHCP: $($scopes.Count) scope(s) on this server"
+}
+
+#endregion
+
+#region DNS -------------------------------------------------------------------
+
+Invoke-Section 'DNS server' {
+    $svc = $script:Services | Where-Object Name -eq 'DNS'
+    if (-not $svc) { Write-Note 'DNS Server not installed.'; return }
+    Write-Note "DNS Server service: $($svc.State) ($($svc.StartMode))"
+    if (-not (Test-Cmd 'Get-DnsServerZone')) { Write-Note 'DnsServer PowerShell module missing.'; return }
+
+    Write-Sub 'Forwarders'
+    $fw = Get-DnsServerForwarder
+    $fwList = @($fw.IPAddress | ForEach-Object { $_.IPAddressToString })
+    Write-Note ('Forwarders: ' + $(if ($fwList.Count) { $fwList -join ', ' } else { '(none - using root hints)' }))
+    Write-Note "Fall back to root hints: $($fw.UseRootHint)"
+
+    Write-Sub 'Zones'
+    Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated -and $_.ZoneName -ne 'TrustAnchors' } |
+        Select-Object ZoneName, ZoneType, IsDsIntegrated, ReplicationScope, DynamicUpdate, IsReverseLookupZone,
+            @{ n = 'MasterServers'; e = { ($_.MasterServers | ForEach-Object { $_.IPAddressToString }) -join ', ' } } |
+        Sort-Object IsReverseLookupZone, ZoneName | Show-Table
+
+    Write-Sub 'Scavenging'
+    try {
+        $sc = Get-DnsServerScavenging
+        Write-Note "Scavenging enabled: $($sc.ScavengingState), interval: $($sc.ScavengingInterval)"
+        if (-not $sc.ScavengingState) { Add-Finding 'DNS scavenging is off (stale records likely)' }
+    } catch { Write-Note 'Could not read scavenging settings.' }
+}
+
+#endregion
+
+#region File shares and DFS ---------------------------------------------------
+
+Invoke-Section 'File shares' {
+    $shares = @(Get-SmbShare | Where-Object { -not $_.Special -and $_.ShareType -eq 'FileSystemDirectory' -and $_.Name -ne 'print$' })
+    if ($IncludeShareSizes) { Write-Note 'Measuring share sizes (robocopy list mode)...' }
+
+    $rows = foreach ($s in $shares) {
+        $acc = (Get-SmbShareAccess -Name $s.Name -ErrorAction SilentlyContinue | ForEach-Object {
+            $deny = if ("$($_.AccessControlType)" -ne 'Allow') { ' (DENY)' } else { '' }
+            "$($_.AccountName)=$($_.AccessRight)$deny"
+        }) -join '; '
+        $row = [ordered]@{
+            Share      = $s.Name
+            Path       = $s.Path
+            Users      = $s.CurrentUsers
+            ABE        = ("$($s.FolderEnumerationMode)" -eq 'AccessBased')
+            Caching    = $s.CachingMode
+            SharePerms = $acc
+        }
+        if ($IncludeShareSizes -and $s.Path) {
+            $sz = Get-FolderSize -Path $s.Path
+            $row.SizeGB = $sz.GB
+            $row.Files  = $sz.Files
+        }
+        $row.Description = $s.Description
+        [pscustomobject]$row
+    }
+    $rows | Show-Table
+
+    $userShares = @($shares | Where-Object { $_.Name -match 'home|user|staff|student|pupil|profile|redirect' })
+    if ($userShares.Count) { Add-Finding ('Likely user-data shares: ' + (($userShares.Name) -join ', ')) }
+    Add-Finding "$($shares.Count) file share(s)"
+
+    Write-Sub 'Active SMB sessions'
+    $sess = @(Get-SmbSession -ErrorAction SilentlyContinue)
+    $open = @(Get-SmbOpenFile -ErrorAction SilentlyContinue)
+    Write-Note ("{0} session(s) from {1} client(s), {2} user(s); {3} open file(s)" -f $sess.Count, @($sess.ClientComputerName | Sort-Object -Unique).Count, @($sess.ClientUserName | Sort-Object -Unique).Count, $open.Count)
+    if ($open.Count) {
+        Write-Note 'Top users by open files:'
+        $open | Group-Object ClientUserName | Sort-Object Count -Descending | Select-Object -First 10 Count, Name | Show-Table
+    }
+}
+
+Invoke-Section 'DFS namespaces and replication' {
+    if (-not (Test-Cmd 'Get-DfsnRoot')) { Write-Note 'DFS Namespace tools not installed.' }
+    else {
+        $roots = @()
+        $roots += @(Get-DfsnRoot -ComputerName $env:COMPUTERNAME -ErrorAction SilentlyContinue)
+        if ($env:USERDNSDOMAIN) { $roots += @(Get-DfsnRoot -Domain $env:USERDNSDOMAIN -ErrorAction SilentlyContinue) }
+        $roots = @($roots | Where-Object { $_ } | Sort-Object Path -Unique)
+        if ($roots.Count) {
+            $roots | Select-Object Path, Type, State | Show-Table
+            Write-Sub 'Namespace folder targets'
+            foreach ($r in $roots) {
+                Get-DfsnFolder -Path "$($r.Path)\*" -ErrorAction SilentlyContinue | ForEach-Object {
+                    Get-DfsnFolderTarget -Path $_.Path -ErrorAction SilentlyContinue
+                } | Select-Object Path, TargetPath, State | Show-Table
+            }
+            Add-Finding "DFS namespaces: $(($roots.Path) -join ', ')"
+        } else { Write-Note 'No DFS namespaces found.' }
+    }
+    if (Test-Cmd 'Get-DfsReplicationGroup') {
+        Write-Sub 'DFS Replication'
+        Get-DfsReplicatedFolder -ErrorAction SilentlyContinue | Select-Object GroupName, FolderName, DfsnPath | Show-Table
+    }
+}
+
+#endregion
+
+#region Printing --------------------------------------------------------------
+
+Invoke-Section 'Print server' {
+    if (-not (Test-Cmd 'Get-Printer')) { Write-Note 'PrintManagement module not available.'; return }
+    $ports = @{}
+    Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { $ports[$_.Name] = $_.PrinterHostAddress }
+    $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.Shared })
+    $printers | Sort-Object Name | Select-Object Name, ShareName, DriverName, PortName, @{ n = 'IP'; e = { $ports[$_.PortName] } }, Location, Published | Show-Table
+    if ($printers.Count) { Add-Finding "$($printers.Count) shared print queue(s)" }
+}
+
+#endregion
+
+#region Known software --------------------------------------------------------
+
+Invoke-Section 'Known school software, licence servers and agents' {
+    $catalogue = [ordered]@{
+        'School management'     = 'KAMAR|MUSAC|Edge Learning|eTAP|Synergetic|Linc-?Ed'
+        'Library'               = 'Access-?It|Oliver|Softlink|Kotui|Destiny|Koha'
+        'Licence servers'       = 'lmgrd|LMTOOLS|FlexNet Publisher|FLEXlm|License Server|Licence Server|License Manager|Licence Manager|Network License|SolidNetWork|SNL Manager|Sentinel (LDK|RMS)|hasplms|ArcGIS License|CodeMeter|Reprise|RLM\b|KeyServer|KeyAccess|Sassafras'
+        'Identity / cloud sync' = 'Azure AD Connect|Entra Connect|Microsoft Entra|Provisioning Agent|AADConnect|ADSync|Google Cloud Directory Sync|GCDS|Password Sync|Google Workspace Password|G Suite Password|Intune Connector|ODJ Connector|GCPW'
+        'Print management'      = 'PaperCut|Equitrac|uniFLOW|FollowMe|YSoft|SafeQ|PrinterLogic|Pharos'
+        'Printer drivers/tools' = 'Konica|Fiery|Ricoh|Kyocera|Fuji ?Xerox|FUJIFILM|Canon|Brother|Epson|Toshiba|Lexmark|HP Universal'
+        'Backup'                = 'Veeam|Backup Exec|Acronis|ShadowProtect|StorageCraft|Datto|Macrium|Carbonite|Arcserve|Altaro|Active Backup|Cohesity|Rubrik|N-able Backup'
+        'Security / AV'         = 'Sophos|ESET|Bitdefender|Trend ?Micro|Webroot|Symantec|McAfee|Trellix|CrowdStrike|SentinelOne|SentinelAgent|Malwarebytes|Kaspersky|Huntress|Cylance|Carbon Black'
+        'Remote access / RMM'   = 'TeamViewer|ScreenConnect|ConnectWise|AnyDesk|Splashtop|N-able|N-central|NinjaRMM|NinjaOne|CentraStage|Kaseya|Atera|LogMeIn|GoTo ?(Resolve|Assist)|Action1|Syncro|RustDesk|Tailscale|ZeroTier'
+        'Deployment / mgmt'     = 'Configuration Manager|SCCM|ConfigMgr|Deployment Toolkit|MDT\b|PDQ|Lansweeper|ManageEngine|Specops|Ivanti|Chocolatey'
+        'Database'              = 'Microsoft SQL Server \d{4} \(64-bit\)|SQL Server \(|SQL Server Express|MySQL Server|MariaDB|PostgreSQL|FileMaker Server|Firebird|MongoDB'
+        'Web / runtime'         = 'Apache|Tomcat|nginx|XAMPP|WampServer|Java\(TM\)|Java \d|OpenJDK|Temurin|Corretto|Node\.js|PHP \d'
+        'Physical security'     = 'Milestone|XProtect|SALTO|ProAccess|Gallagher|Command Centre|Inner Range|Inception|Integriti|Protege|Hikvision|HikCentral|iVMS|Genetec|Avigilon|Dahua|Paxton|Net2|Nx Witness|Surveillance'
+        'Network / filtering'   = 'Linewize|Lightspeed|Fortinet|FortiClient|GlobalProtect|Palo Alto|Cisco|Aruba|ClearPass|UniFi|Ubiquiti|Meraki|Ruckus'
+        'Virtualisation'        = 'VMware|Citrix|VirtualBox|Proxmox|Nutanix|XenServer'
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[object]
+
+    $uninstall = Get-ItemProperty -Path @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -and -not $_.ParentKeyName }
+    foreach ($u in $uninstall) {
+        $candidates.Add([pscustomobject]@{ Source = 'Installed'; Name = $u.DisplayName; Detail = ("$($u.DisplayVersion) $($u.Publisher)").Trim(); Text = "$($u.DisplayName) $($u.Publisher)" })
+    }
+    foreach ($s in $script:Services) {
+        if ($s.PathName -match '^"?[A-Za-z]:\\Windows\\(System32|SysWOW64)\\') { continue }
+        $candidates.Add([pscustomobject]@{ Source = 'Service'; Name = $s.DisplayName; Detail = "$($s.Name) [$($s.State)/$($s.StartMode)]"; Text = "$($s.Name) $($s.DisplayName) $($s.PathName)" })
+    }
+    $folderRoots = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { $_.DeviceID + '\' }) + @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData)
+    foreach ($root in ($folderRoots | Where-Object { $_ } | Sort-Object -Unique)) {
+        Get-ChildItem -Path $root -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $candidates.Add([pscustomobject]@{ Source = 'Folder'; Name = $_.FullName; Detail = 'modified ' + $_.LastWriteTime.ToString('yyyy-MM-dd'); Text = $_.Name })
+        }
+    }
+
+    $hits = foreach ($c in $candidates) {
+        foreach ($cat in $catalogue.Keys) {
+            if ($c.Text -match ('\b(?:' + $catalogue[$cat] + ')')) {
+                [pscustomobject]@{ Category = $cat; Source = $c.Source; Name = $c.Name; Detail = $c.Detail }
+                break
+            }
+        }
+    }
+    $hits = @($hits | Sort-Object Category, Source, Name -Unique)
+    $hits | Show-Table -Property Category, Source, Name, Detail
+
+    foreach ($cat in @('School management', 'Library', 'Licence servers', 'Identity / cloud sync', 'Print management', 'Backup', 'Physical security', 'Database', 'Remote access / RMM', 'Security / AV')) {
+        $names = @($hits | Where-Object { $_.Category -eq $cat } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+        if ($names.Count) {
+            $list = ($names | Select-Object -First 4) -join '; '
+            if ($names.Count -gt 4) { $list += " (+$($names.Count - 4) more)" }
+            Add-Finding "${cat}: $list"
+        }
+    }
+
+    Write-Sub 'Licensing checks'
+    try {
+        $sls = Get-CimInstance SoftwareLicensingService -ErrorAction Stop
+        if ($sls.IsKeyManagementServiceMachine) {
+            Write-Flag "This server is a KMS host (port $($sls.KeyManagementServiceListeningPort), current count $($sls.KeyManagementServiceCurrentCount))."
+            Add-Finding 'KMS activation host'
+        } else { Write-Note 'Not a KMS host.' }
+    } catch { Write-Note 'Could not query KMS status.' }
+    Write-Note 'Note: "FlexNet Licensing Service" on its own is a client component (Autodesk/Adobe). lmgrd/LMTOOLS or a vendor licence manager means a real licence server.'
+}
+
+#endregion
+
+#region SQL, IIS, Hyper-V -----------------------------------------------------
+
+Invoke-Section 'SQL Server instances and databases' {
+    $inst = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL' -ErrorAction SilentlyContinue
+    if (-not $inst) { Write-Note 'No SQL Server instances found.'; return }
+    $names = @($inst.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { $_.Name })
+
+    foreach ($n in $names) {
+        $server = if ($n -eq 'MSSQLSERVER') { 'localhost' } else { "localhost\$n" }
+        Write-Sub "Instance $server"
+        $cn = $null
+        try {
+            $cn = New-Object System.Data.SqlClient.SqlConnection "Server=$server;Integrated Security=True;Connect Timeout=5"
+            $cn.Open()
+            $cmd = $cn.CreateCommand()
+            $cmd.CommandText = "SELECT CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64))"
+            $r = $cmd.ExecuteReader(); [void]$r.Read()
+            $edition = $r.GetString(0); $version = $r.GetString(1); $r.Close()
+            Write-Note "Edition: $edition   Version: $version"
+
+            $cmd.CommandText = @'
+SELECT d.name AS DatabaseName, d.state_desc AS State, d.recovery_model_desc AS Recovery,
+       CAST(SUM(CAST(mf.size AS bigint)) * 8 / 1024.0 AS decimal(12,1)) AS SizeMB
+FROM sys.databases d LEFT JOIN sys.master_files mf ON mf.database_id = d.database_id
+WHERE d.database_id > 4
+GROUP BY d.name, d.state_desc, d.recovery_model_desc
+ORDER BY d.name
+'@
+            $dt = New-Object System.Data.DataTable
+            $dt.Load($cmd.ExecuteReader())
+            $dbs = @($dt.Rows | Select-Object DatabaseName, State, Recovery, SizeMB)
+            $dbs | Show-Table
+            if ($dbs.Count) { Add-Finding ("SQL $server ($edition): " + (($dbs.DatabaseName) -join ', ')) }
+            if ($edition -match 'Express') {
+                $big = @($dbs | Where-Object { $_.SizeMB -is [decimal] -and $_.SizeMB -gt 8000 })
+                if ($big.Count) { Write-Flag 'SQL Express database(s) approaching the 10 GB limit.'; Add-Finding "SQL Express DB near 10 GB limit on $server" }
+            }
+        } catch {
+            Write-Note "Could not query instance: $($_.Exception.Message)"
+            Write-Note 'Your account may not have a SQL login. The instance still exists.'
+            Add-Finding "SQL instance $server (could not log in)"
+        } finally { if ($cn) { $cn.Dispose() } }
+    }
+}
+
+Invoke-Section 'IIS websites' {
+    if (-not ($script:Services | Where-Object Name -eq 'W3SVC')) { Write-Note 'IIS not installed.'; return }
+    Import-Module WebAdministration -Verbose:$false
+    Get-Website | Select-Object Name, State, PhysicalPath,
+        @{ n = 'Bindings'; e = { ($_.bindings.Collection | ForEach-Object { "$($_.protocol)/$($_.bindingInformation)" }) -join ', ' } } | Show-Table
+}
+
+Invoke-Section 'Hyper-V guests' {
+    if (-not ($script:Services | Where-Object Name -eq 'vmms')) { Write-Note 'Not a Hyper-V host.'; return }
+    $vms = @(Get-VM)
+    $vms | Select-Object Name, State, @{ n = 'CPUs'; e = { $_.ProcessorCount } }, @{ n = 'MemGB'; e = { [math]::Round($_.MemoryAssigned / 1GB, 1) } }, Uptime, Generation, Version | Show-Table
+    Add-Finding "Hyper-V host with $($vms.Count) VM(s)"
+}
+
+#endregion
+
+#region Services, ports, tasks ------------------------------------------------
+
+Invoke-Section 'Third-party services' {
+    $third = @($script:Services | Where-Object { $_.PathName -and $_.PathName -notmatch '^"?[A-Za-z]:\\Windows\\' -and $_.PathName -notmatch 'Windows Defender' })
+    $third | Sort-Object State, DisplayName | Select-Object State, StartMode, Name, DisplayName, StartName, @{ n = 'Path'; e = { Limit-Text $_.PathName 110 } } | Show-Table
+
+    $stopped = @($third | Where-Object { $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' })
+    if ($stopped.Count) {
+        Write-Flag ('Set to Automatic but not running: ' + (($stopped.DisplayName) -join ', '))
+        Add-Finding "$($stopped.Count) third-party auto-start service(s) not running"
+    }
+
+    Write-Sub 'Services running as named accounts (all services)'
+    $builtin = '^(LocalSystem|NT AUTHORITY\\|NT SERVICE\\|LocalService|NetworkService)$|^(NT AUTHORITY|NT SERVICE)\\'
+    $named = @($script:Services | Where-Object { $_.StartName -and $_.StartName -notmatch $builtin })
+    $named | Select-Object Name, DisplayName, StartName, State | Show-Table
+    if ($named.Count) { Add-Finding ("Services using named accounts (password changes will break them): " + ((($named.StartName) | Sort-Object -Unique) -join ', ')) }
+}
+
+Invoke-Section 'Listening ports' {
+    $portNames = @{
+        53 = 'DNS'; 67 = 'DHCP'; 69 = 'TFTP (WDS/PXE)'; 80 = 'HTTP'; 88 = 'Kerberos'; 123 = 'NTP'; 135 = 'RPC'; 137 = 'NetBIOS'; 139 = 'NetBIOS/SMB'
+        389 = 'LDAP'; 443 = 'HTTPS'; 445 = 'SMB'; 464 = 'Kerberos pwd'; 515 = 'LPD'; 631 = 'IPP'; 636 = 'LDAPS'; 1433 = 'SQL Server'; 1434 = 'SQL Browser'
+        1688 = 'KMS'; 1812 = 'RADIUS'; 1813 = 'RADIUS acct'; 1947 = 'Sentinel HASP licence'; 2080 = 'Autodesk licence (adskflex)'; 3268 = 'Global Catalog'
+        3269 = 'Global Catalog SSL'; 3306 = 'MySQL'; 3389 = 'RDP'; 4011 = 'PXE'; 5053 = 'RLM licence'; 5432 = 'PostgreSQL'; 5985 = 'WinRM'; 5986 = 'WinRM SSL'
+        8080 = 'HTTP alt'; 8443 = 'HTTPS alt'; 8530 = 'WSUS'; 8531 = 'WSUS SSL'; 9100 = 'Raw print'; 9191 = 'PaperCut'; 9192 = 'PaperCut SSL'
+        9389 = 'AD Web Services'; 22350 = 'CodeMeter licence'; 25734 = 'SolidWorks SNL licence'
+    }
+    27000..27009 | ForEach-Object { $portNames[$_] = 'FlexLM licence' }
+    $licencePorts = @(1947, 2080, 5053, 22350, 25734) + (27000..27009)
+
+    $pidName = @{}
+    Get-Process | ForEach-Object { $pidName[[int]$_.Id] = $_.ProcessName }
+    $pidSvc = @{}
+    $script:Services | Where-Object { $_.ProcessId } | Group-Object ProcessId | ForEach-Object { $pidSvc[[int]$_.Name] = ($_.Group.Name -join ',') }
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalPort -lt 49152 -or $portNames.ContainsKey([int]$_.LocalPort) } |
+        Group-Object LocalPort, OwningProcess | ForEach-Object {
+            $f = $_.Group[0]; $p = [int]$f.OwningProcess; $port = [int]$f.LocalPort
+            $rows.Add([pscustomobject]@{ Proto = 'TCP'; Port = $port; Address = (($_.Group.LocalAddress | Sort-Object -Unique) -join ', '); Process = $pidName[$p]; PID = $p; Services = (Limit-Text $pidSvc[$p] 60); Likely = $portNames[$port] })
+        }
+    Get-NetUDPEndpoint -ErrorAction SilentlyContinue |
+        Where-Object { $portNames.ContainsKey([int]$_.LocalPort) } |
+        Group-Object LocalPort, OwningProcess | ForEach-Object {
+            $f = $_.Group[0]; $p = [int]$f.OwningProcess; $port = [int]$f.LocalPort
+            $rows.Add([pscustomobject]@{ Proto = 'UDP'; Port = $port; Address = (($_.Group.LocalAddress | Sort-Object -Unique) -join ', '); Process = $pidName[$p]; PID = $p; Services = (Limit-Text $pidSvc[$p] 60); Likely = $portNames[$port] })
+        }
+    $rows | Sort-Object Proto, Port | Show-Table
+    Write-Note 'TCP ports 49152+ (dynamic RPC) hidden unless known.'
+
+    $lic = @($rows | Where-Object { $licencePorts -contains $_.Port } | ForEach-Object { "$($_.Port) ($($_.Process))" } | Sort-Object -Unique)
+    if ($lic.Count) { Add-Finding ('Licence server ports listening: ' + ($lic -join ', ')) }
+}
+
+Invoke-Section 'Scheduled tasks (non-Microsoft)' {
+    $noise = '^(MicrosoftEdgeUpdate|GoogleUpdate|OneDrive|User_Feed_Synchronization|Optimize Start Menu|CreateExplorerShellUnelevatedTask|npcapwatchdog)'
+    $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.TaskName -notmatch $noise })
+    $tasks | ForEach-Object {
+        $info = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+        [pscustomobject]@{
+            Task       = $_.TaskPath + $_.TaskName
+            State      = $_.State
+            RunAs      = $_.Principal.UserId
+            Action     = Limit-Text ((($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join ' | ')) 110
+            LastRun    = if ($info -and $info.LastRunTime -and $info.LastRunTime.Year -gt 2000) { $info.LastRunTime.ToString('yyyy-MM-dd HH:mm') } else { '' }
+            LastResult = if ($info) { '0x{0:X}' -f $info.LastTaskResult } else { '' }
+        }
+    } | Show-Table
+}
+
+#endregion
+
+#region Certificates, backups, errors -----------------------------------------
+
+Invoke-Section 'Certificates (LocalMachine\My)' {
+    $now = Get-Date
+    $certs = @(Get-ChildItem Cert:\LocalMachine\My | ForEach-Object {
+        [pscustomobject]@{ Subject = Limit-Text $_.Subject 70; Expires = $_.NotAfter.ToString('yyyy-MM-dd'); DaysLeft = [int]($_.NotAfter - $now).TotalDays; Issuer = Limit-Text $_.Issuer 60; Thumbprint = $_.Thumbprint }
+    })
+    $certs | Sort-Object DaysLeft | Show-Table
+    $soon = @($certs | Where-Object { $_.DaysLeft -lt 60 })
+    if ($soon.Count) { Write-Note 'Auto-enrolled DC/computer certs usually renew themselves; check anything bound to IIS or an app.'; Add-Finding "$($soon.Count) certificate(s) expired or expiring within 60 days" }
+}
+
+Invoke-Section 'Backups and shadow copies' {
+    $vols = @{}
+    Get-CimInstance Win32_Volume -ErrorAction SilentlyContinue | ForEach-Object { $vols[$_.DeviceID] = $_.DriveLetter }
+    $sc = @(Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue)
+    Write-Sub 'Volume shadow copies (Previous Versions)'
+    if ($sc.Count) {
+        $sc | Group-Object VolumeName | ForEach-Object {
+            [pscustomobject]@{ Volume = $vols[$_.Name]; Copies = $_.Count; Newest = ($_.Group | Sort-Object InstallDate -Descending | Select-Object -First 1).InstallDate }
+        } | Show-Table
+    } else { Write-Note 'No shadow copies found.' }
+
+    Write-Sub 'Windows Server Backup'
+    if (Test-Cmd 'Get-WBSummary') {
+        try {
+            $wb = Get-WBSummary
+            [pscustomobject]@{ LastSuccess = $wb.LastSuccessfulBackupTime; LastResult = ('0x{0:X}' -f $wb.LastBackupResultHR); NextBackup = $wb.NextBackupTime; Versions = $wb.NumberOfVersions } | Show-List
+            if ($wb.LastSuccessfulBackupTime -and $wb.LastSuccessfulBackupTime -lt (Get-Date).AddDays(-7)) { Add-Finding "Windows Server Backup last succeeded $($wb.LastSuccessfulBackupTime)" }
+        } catch { Write-Note "Could not read WSB status: $($_.Exception.Message)" }
+    } else { Write-Note 'Windows Server Backup not installed. Check third-party backup in the software section.' }
+}
+
+Invoke-Section 'Recent errors (last 24 hours)' {
+    $since = (Get-Date).AddDays(-1)
+    foreach ($log in @('System', 'Application', 'Directory Service', 'DNS Server', 'DFS Replication')) {
+        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2; StartTime = $since } -ErrorAction SilentlyContinue)
+        if (-not $ev.Count) { continue }
+        Write-Sub "$log : $($ev.Count) error(s)"
+        $ev | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object {
+            $e = $_.Group[0]
+            [pscustomobject]@{ Count = $_.Count; Source = $e.ProviderName; EventId = $e.Id; Sample = Limit-Text (("$($e.Message)" -split "`r?`n")[0]) 120 }
+        } | Show-Table
+    }
+}
+
+#endregion
+
+#region Summary ---------------------------------------------------------------
+
+Write-Header 'Quick summary'
+if ($script:Findings.Count) { $script:Findings | ForEach-Object { Write-Host "  - $_" } }
+else { Write-Host '  Nothing notable flagged.' }
+Write-Host ''
+Write-Host "Report saved to: $reportPath" -ForegroundColor Green
+
+#endregion
+
+}
+finally {
+    try { Stop-Transcript | Out-Null } catch { }
+}
